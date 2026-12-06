@@ -4,24 +4,22 @@ import android.content.Context;
 import android.graphics.PorterDuff;
 import android.graphics.PorterDuffColorFilter;
 import android.graphics.drawable.Drawable;
-import android.text.SpannableStringBuilder;
-import android.text.Spanned;
-import android.text.style.ImageSpan;
+import android.graphics.drawable.InsetDrawable;
 import android.util.Log;
 import android.view.View;
 import android.widget.TextView;
 
-/** Appends a lock to the username of private accounts in followers/following list rows. */
+/** Shows a lock after the username of private accounts in followers/following list rows. */
 @SuppressWarnings("unused")
 public class PrivateAccountIndicator {
 
     private static int usernameId;
     private static int lockId;
 
-    /** Marker type, so a row Instagram didn't rebind isn't given a second lock. */
-    private static class LockSpan extends ImageSpan {
-        LockSpan(Drawable drawable) {
-            super(drawable, ImageSpan.ALIGN_BASELINE);
+    /** Marker type, so the lock can be told apart from anything else on a recycled row. */
+    private static class LockDrawable extends InsetDrawable {
+        LockDrawable(Drawable drawable) {
+            super(drawable, 0);
         }
     }
 
@@ -30,10 +28,9 @@ public class PrivateAccountIndicator {
         return null;
     }
 
+    // Runs for every row, since recycled rows of public accounts must lose a previous lock.
     public static void onRowBound(View row, Object user) {
         try {
-            if (!Boolean.TRUE.equals(isPrivate(user))) return;
-
             Context context = row.getContext();
             if (usernameId == 0) {
                 usernameId = context.getResources().getIdentifier("follow_list_username", "id", context.getPackageName());
@@ -43,20 +40,20 @@ public class PrivateAccountIndicator {
             if (!(view instanceof TextView) || lockId == 0) return;
             TextView username = (TextView) view;
 
-            CharSequence text = username.getText();
-            if (text instanceof Spanned
-                    && ((Spanned) text).getSpans(0, text.length(), LockSpan.class).length > 0) return;
-
-            Drawable lock = context.getDrawable(lockId).mutate();
-            int size = Math.round(username.getTextSize());
-            lock.setBounds(0, 0, size, size);
-            lock.setColorFilter(new PorterDuffColorFilter(username.getCurrentTextColor(), PorterDuff.Mode.SRC_IN));
-
-            SpannableStringBuilder withLock = new SpannableStringBuilder(text).append(' ');
-            int start = withLock.length();
-            withLock.append('￼')
-                    .setSpan(new LockSpan(lock), start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            username.setText(withLock);
+            // A compound drawable sits outside the text, so ellipsizing a long username keeps it visible.
+            Drawable[] drawables = username.getCompoundDrawablesRelative();
+            Drawable end = drawables[2] instanceof LockDrawable ? null : drawables[2];
+            if (Boolean.TRUE.equals(isPrivate(user))) {
+                Drawable icon = context.getDrawable(lockId).mutate();
+                icon.setColorFilter(new PorterDuffColorFilter(username.getCurrentTextColor(), PorterDuff.Mode.SRC_IN));
+                end = new LockDrawable(icon);
+                int size = Math.round(username.getTextSize());
+                end.setBounds(0, 0, size, size);
+                username.setCompoundDrawablePadding(size / 4);
+            }
+            if (end != drawables[2]) {
+                username.setCompoundDrawablesRelative(drawables[0], drawables[1], end, drawables[3]);
+            }
         } catch (Exception e) {
             Log.e("PrivateAccountIndicator", "Failed to bind", e);
         }
