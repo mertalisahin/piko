@@ -14,7 +14,7 @@ import kotlin.test.assertEquals
  * Runs the patch against a real Instagram APKM. Skipped unless INSTAGRAM_APKM points at one:
  * `$env:INSTAGRAM_APKM = "C:\path\to\instagram.apkm"; .\gradlew.bat :patches:test`
  */
-class PrivateAccountIndicatorPatchTest {
+class InstagramPatchesTest {
     @Test
     fun appliesToInstagram() {
         val apkm = System.getenv("INSTAGRAM_APKM")?.let(::File) ?: return
@@ -26,10 +26,10 @@ class PrivateAccountIndicatorPatchTest {
             }
 
             Patcher(PatcherConfig(baseApk, File(workDir, "patcher"))).use { patcher ->
-                patcher += setOf(privateAccountIndicatorPatch)
+                patcher += setOf(privateAccountIndicatorPatch, blockCheckPatch)
                 val results = runBlocking { patcher().toList() }
                 results.forEach { result -> result.exception?.let { throw it } }
-                assertEquals(listOf(privateAccountIndicatorPatch), results.map { it.patch })
+                assertEquals(setOf(privateAccountIndicatorPatch, blockCheckPatch), results.map { it.patch }.toSet())
             }
         } finally {
             workDir.deleteRecursively()
