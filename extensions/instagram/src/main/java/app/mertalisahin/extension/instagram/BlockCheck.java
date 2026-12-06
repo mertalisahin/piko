@@ -11,7 +11,9 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
+import android.widget.AbsListView;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -47,6 +49,9 @@ public class BlockCheck {
     private static Field sessionField, listTypeField, configField, dataField;
     private static boolean unresolvable;
     private static WeakReference<View> buttonList = new WeakReference<>(null);
+    // Not persisted: a filter silently left on after a restart would look like missing accounts.
+    private static final String[] FILTERS = {"All", "Private", "Public", "Verified"};
+    private static int filter;
 
     /** Replaced at patch time with Instagram's obfuscated names, one per line (see BlockCheckPatch). */
     private static String names() {
@@ -59,10 +64,11 @@ public class BlockCheck {
     }
 
     // Called for every row of every followers/following list.
-    public static void onRowBound(Object binder, int position, View row) {
+    public static void onRowBound(Object binder, int position, View row, Object user) {
         try {
             Object session = ownFollowingSession(binder);
             if (session == null) return;
+            setRowShown(row, matchesFilter(user));
             String myId = (String) session.getClass().getMethod("getUserId").invoke(session);
             SharedPreferences prefs = row.getContext().getSharedPreferences("mertalisahin_block_check", Context.MODE_PRIVATE);
             showPending(row, prefs, myId);
@@ -181,7 +187,50 @@ public class BlockCheck {
         return found;
     }
 
-    /** Floating "Check blocks" button over the own Following list, shown while the list is on screen. */
+    private static boolean matchesFilter(Object user) {
+        if (filter == 0) return true;
+        try {
+            if (filter == 3) return Boolean.TRUE.equals(invoke(user, name(11)));
+            return (filter == 1) == Boolean.TRUE.equals(invoke(user, name(10)));
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to read row user", e);
+            return true;
+        }
+    }
+
+    // ListView measures a 0 height freely, so a filtered-out row is 1px tall and invisible.
+    private static void setRowShown(View row, boolean shown) {
+        ViewGroup.LayoutParams params = row.getLayoutParams();
+        if (shown) {
+            if (params == null || params.height != 1) return;
+            params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
+            row.setLayoutParams(params);
+            row.setVisibility(View.VISIBLE);
+        } else {
+            if (params == null) params = new AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+            params.height = 1;
+            row.setLayoutParams(params);
+            row.setVisibility(View.INVISIBLE);
+        }
+    }
+
+    private static TextView pill(Context context, String text, float density) {
+        TextView pill = new TextView(context);
+        pill.setText(text);
+        pill.setTextColor(Color.WHITE);
+        pill.setTextSize(14);
+        pill.setGravity(Gravity.CENTER);
+        int padH = Math.round(16 * density), padV = Math.round(10 * density);
+        pill.setPadding(padH, padV, padH, padV);
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(0xE6262626);
+        background.setCornerRadius(24 * density);
+        pill.setBackground(background);
+        pill.setElevation(6 * density);
+        return pill;
+    }
+
+    /** Floating Filter and Check blocks buttons over the own Following list, shown while the list is on screen. */
     private static void addButton(View row, Object session, String myId, SharedPreferences prefs) {
         if (!(row.getParent() instanceof View)) return;
         View list = (View) row.getParent();
@@ -193,20 +242,21 @@ public class BlockCheck {
 
         Context context = list.getContext();
         float density = context.getResources().getDisplayMetrics().density;
-        TextView button = new TextView(context);
-        button.setText("Check blocks");
-        button.setTextColor(Color.WHITE);
-        button.setTextSize(14);
-        button.setGravity(Gravity.CENTER);
-        int padH = Math.round(16 * density), padV = Math.round(10 * density);
-        button.setPadding(padH, padV, padH, padV);
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(0xE6262626);
-        background.setCornerRadius(24 * density);
-        button.setBackground(background);
-        button.setElevation(6 * density);
+        TextView filterPill = pill(context, "Filter: " + FILTERS[filter], density);
+        filterPill.setOnClickListener(v -> chooseFilter(filterPill, list));
+        TextView checkPill = pill(context, "Check blocks", density);
+        checkPill.setOnClickListener(v -> runManually(checkPill, session, myId, prefs));
+        LinearLayout button = new LinearLayout(context);
+        button.addView(filterPill);
+        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        gap.setMarginStart(Math.round(8 * density));
+        button.addView(checkPill, gap);
+        // Room for the pills' shadows.
+        int shadow = Math.round(6 * density);
+        button.setPadding(shadow, shadow, shadow, shadow);
+        button.setClipToPadding(false);
         button.setVisibility(View.GONE);
-        button.setOnClickListener(v -> runManually(button, session, myId, prefs));
         overlay.addView(button, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
@@ -241,6 +291,23 @@ public class BlockCheck {
             }
         });
         place.run();
+    }
+
+    private static void chooseFilter(TextView filterPill, View list) {
+        try {
+            new AlertDialog.Builder(filterPill.getContext())
+                    .setTitle("Show accounts")
+                    .setSingleChoiceItems(FILTERS, filter, (dialog, which) -> {
+                        filter = which;
+                        filterPill.setText("Filter: " + FILTERS[which]);
+                        dialog.dismiss();
+                        // Rebinds the visible rows, which applies the filter to them.
+                        if (list instanceof AbsListView) ((AbsListView) list).invalidateViews();
+                    })
+                    .show();
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to show filter", e);
+        }
     }
 
     /** Runs a check now, ignoring the interval, and always reports the outcome. */

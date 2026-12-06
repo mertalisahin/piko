@@ -72,6 +72,13 @@ internal object UserIdFingerprint : Fingerprint(
     ),
 )
 
+internal object IsVerifiedGetterFingerprint : Fingerprint(
+    definingClass = USER_CLASS,
+    returnType = "Ljava/lang/Boolean;",
+    parameters = listOf(),
+    filters = listOf(literal("is_verified".hashCode())),
+)
+
 internal object NamesExtensionFingerprint : Fingerprint(
     definingClass = EXTENSION_CLASS,
     name = "names",
@@ -85,10 +92,11 @@ private fun Method.typeOf(opcode: Opcode) =
     (implementation!!.instructions.first { it.opcode == opcode } as ReferenceInstruction).reference.let { (it as TypeReference).type }
 
 @Suppress("unused")
-val blockCheckPatch = patch(
-    name = "Block check",
-    description = "When you open your own Following list, checks it against the last saved copy and " +
-        "lists accounts that vanished and can no longer be found: they blocked you, or deactivated their account.",
+val followingListToolsPatch = patch(
+    name = "Following list tools",
+    description = "Adds Filter (private, public, verified) and Check blocks buttons to your own Following list. " +
+        "The block check also runs on its own at most every 6 hours, and lists accounts that vanished from your " +
+        "Following and can no longer be found: they blocked you, or deactivated their account.",
 ) {
     compatibleWith(COMPATIBILITY_INSTAGRAM)
 
@@ -122,6 +130,8 @@ val blockCheckPatch = patch(
             UserIdFingerprint.instructionMatches.last().methodReference.name,
             profileRequest.definingClass.javaName(),
             profileRequest.name,
+            IsPrivateGetterFingerprint.originalMethod.name,
+            IsVerifiedGetterFingerprint.originalMethod.name,
         )
         Logger.getLogger("BlockCheckPatch").info("Resolved $names, callback base $callbackBase")
         NamesExtensionFingerprint.method.apply {
@@ -141,7 +151,7 @@ val blockCheckPatch = patch(
         FollowListBindViewFingerprint.method.apply {
             addInstructionsAtControlFlowLabel(
                 instructions.indexOfFirst { it.opcode == Opcode.RETURN_VOID },
-                "invoke-static/range {p0 .. p2}, $EXTENSION_CLASS->onRowBound(Ljava/lang/Object;ILandroid/view/View;)V",
+                "invoke-static/range {p0 .. p3}, $EXTENSION_CLASS->onRowBound(Ljava/lang/Object;ILandroid/view/View;Ljava/lang/Object;)V",
             )
         }
     }

@@ -26,10 +26,10 @@ class InstagramPatchesTest {
             }
 
             Patcher(PatcherConfig(baseApk, File(workDir, "patcher"))).use { patcher ->
-                patcher += setOf(privateAccountIndicatorPatch, blockCheckPatch)
+                patcher += setOf(privateAccountIndicatorPatch, followingListToolsPatch)
                 val results = runBlocking { patcher().toList() }
                 results.forEach { result -> result.exception?.let { throw it } }
-                assertEquals(setOf(privateAccountIndicatorPatch, blockCheckPatch), results.map { it.patch }.toSet())
+                assertEquals(setOf(privateAccountIndicatorPatch, followingListToolsPatch), results.map { it.patch }.toSet())
             }
         } finally {
             workDir.deleteRecursively()
