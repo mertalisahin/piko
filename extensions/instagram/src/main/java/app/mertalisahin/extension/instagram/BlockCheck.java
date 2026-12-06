@@ -12,10 +12,12 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.widget.AbsListView;
+import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.WrapperListAdapter;
 
 import org.json.JSONObject;
 
@@ -29,6 +31,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -48,6 +51,11 @@ public class BlockCheck {
     private static String[] names;
     private static Field sessionField, listTypeField, configField, dataField;
     private static boolean unresolvable;
+    private static final Object[] NOT_OWN = {};
+    // Per row binder (one per list): {session, myId} if it is the own Following list, else NOT_OWN.
+    private static final Map<Object, Object[]> binderInfo = new WeakHashMap<>();
+    private static final Map<String, Method> methodCache = new ConcurrentHashMap<>();
+    private static Class<?> rowBinderClass;
     // Each follow list on screen (e.g. both tabs of a pager) and the Filter button floating over it.
     private static final Map<View, TextView> filterPills = new WeakHashMap<>();
     // Not persisted: a filter silently left on after a restart would look like missing accounts.
@@ -64,21 +72,22 @@ public class BlockCheck {
         return names[index];
     }
 
-    // Called for every row of every followers/following list: the filter applies to all of them,
-    // the block check only to the logged-in user's own Following list.
+    // Called after Instagram binds a row of any followers/following list. Adds the floating buttons,
+    // and runs the block check for the logged-in user's own Following list.
     public static void onRowBound(Object binder, int position, View row, Object user) {
         try {
-            setRowShown(row, matchesFilter(user));
-            Object session = ownFollowingSession(binder);
-            if (session == null) {
-                row.post(() -> addButton(row, null, null, null));
+            Object[] own = ownFollowing(binder);
+            boolean hasButton = row.getParent() != null && filterPills.containsKey(row.getParent());
+            if (own == NOT_OWN) {
+                // A new row isn't attached yet, so the list it belongs to is only known after this.
+                if (!hasButton) row.post(() -> addButton(row, null, null, null));
                 return;
             }
-            String myId = (String) session.getClass().getMethod("getUserId").invoke(session);
+            Object session = own[0];
+            String myId = (String) own[1];
             SharedPreferences prefs = row.getContext().getSharedPreferences("mertalisahin_block_check", Context.MODE_PRIVATE);
             showPending(row, prefs, myId);
-            // Rows are bound before ListView attaches them, so the list is only known after this.
-            row.post(() -> addButton(row, session, myId, prefs));
+            if (!hasButton) row.post(() -> addButton(row, session, myId, prefs));
             if (System.currentTimeMillis() - prefs.getLong("last_" + myId, 0) < INTERVAL_MS) return;
             if (!running.compareAndSet(false, true)) return;
             new Thread(() -> {
@@ -96,28 +105,34 @@ public class BlockCheck {
         }
     }
 
-    /** The session if this row belongs to the logged-in user's own Following list, else null. */
-    private static Object ownFollowingSession(Object binder) throws Exception {
-        if (unresolvable) return null;
+    /** {session, myId} if this binder shows the logged-in user's own Following list, else NOT_OWN. Cached per binder. */
+    private static Object[] ownFollowing(Object binder) throws Exception {
+        Object[] info = binderInfo.get(binder);
+        if (info != null) return info;
+        if (unresolvable) return NOT_OWN;
         if (sessionField == null && !resolveFields(binder.getClass())) {
             unresolvable = true;
             Log.e(TAG, "Follow list binder layout not recognised");
-            return null;
+            return NOT_OWN;
         }
+        info = NOT_OWN;
         Object listType = listTypeField.get(binder);
-        if (!(listType instanceof Enum) || !"FOLLOWING".equals(((Enum<?>) listType).name())) return null;
-        Object session = sessionField.get(binder);
-        Object config = configField.get(binder);
-        Object data = config == null ? null : dataField.get(config);
-        if (session == null || data == null) return null;
-        String myId = (String) session.getClass().getMethod("getUserId").invoke(session);
-        // FollowListData holds the id of the profile whose list this is among its String fields.
-        for (Field f : data.getClass().getDeclaredFields()) {
-            if (f.getType() != String.class) continue;
-            f.setAccessible(true);
-            if (myId.equals(f.get(data))) return session;
+        if (listType instanceof Enum && "FOLLOWING".equals(((Enum<?>) listType).name())) {
+            Object session = sessionField.get(binder);
+            Object config = configField.get(binder);
+            Object data = config == null ? null : dataField.get(config);
+            // Not set up yet: decide on a later row instead of caching a wrong answer.
+            if (session == null || data == null) return NOT_OWN;
+            String myId = (String) session.getClass().getMethod("getUserId").invoke(session);
+            // FollowListData holds the id of the profile whose list this is among its String fields.
+            for (Field f : data.getClass().getDeclaredFields()) {
+                if (f.getType() != String.class) continue;
+                f.setAccessible(true);
+                if (myId.equals(f.get(data))) info = new Object[]{session, myId};
+            }
         }
-        return null;
+        binderInfo.put(binder, info);
+        return info;
     }
 
     private static boolean resolveFields(Class<?> binderClass) {
@@ -203,19 +218,46 @@ public class BlockCheck {
         }
     }
 
-    // ListView measures a 0 height freely, so a filtered-out row is 1px tall and invisible.
-    private static void setRowShown(View row, boolean shown) {
-        ViewGroup.LayoutParams params = row.getLayoutParams();
-        if (shown) {
-            if (params == null || params.height != 1) return;
-            params.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            row.setLayoutParams(params);
-            row.setVisibility(View.VISIBLE);
-        } else {
-            if (params == null) params = new AbsListView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
-            params.height = 1;
-            row.setLayoutParams(params);
-            row.setVisibility(View.INVISIBLE);
+    /** Called by Instagram's list adapters for every row they add; true leaves the row out. */
+    public static boolean skipRow(Object binder, Object model) {
+        if (filter == 0 || binder == null) return false;
+        try {
+            if (rowBinderClass == null) rowBinderClass = Class.forName(name(12));
+            return binder.getClass() == rowBinderClass && !matchesFilter(model);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to filter row", e);
+            return false;
+        }
+    }
+
+    /** Rebuilds a list's rows through its adapter's own rebuild method, which re-applies the filter. */
+    private static void refreshList(View list) {
+        if (!(list instanceof AbsListView)) return;
+        Object adapter = ((AbsListView) list).getAdapter();
+        if (adapter instanceof WrapperListAdapter) adapter = ((WrapperListAdapter) adapter).getWrappedAdapter();
+        if (adapter == null) return;
+        try {
+            for (String entry : name(13).split(";")) {
+                String[] parts = entry.split("\\|");
+                if (parts.length != 3 || !parts[0].equals(adapter.getClass().getName())) continue;
+                for (Method m : adapter.getClass().getDeclaredMethods()) {
+                    Class<?>[] types = m.getParameterTypes();
+                    if (!m.getName().equals(parts[1]) || types.length != Integer.parseInt(parts[2])) continue;
+                    Object[] args = new Object[types.length];
+                    for (int i = 0; i < types.length; i++) {
+                        if (types[i] == boolean.class) args[i] = false;
+                        else if (types[i] == int.class) args[i] = 0;
+                        else if (types[i].isInstance(adapter)) args[i] = adapter;
+                    }
+                    m.setAccessible(true);
+                    m.invoke(Modifier.isStatic(m.getModifiers()) ? null : adapter, args);
+                    return;
+                }
+            }
+            Log.e(TAG, "No rebuild method for " + adapter.getClass().getName());
+            if (adapter instanceof BaseAdapter) ((BaseAdapter) adapter).notifyDataSetChanged();
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to refresh list", e);
         }
     }
 
@@ -310,10 +352,10 @@ public class BlockCheck {
                     .setSingleChoiceItems(FILTERS, filter, (dialog, which) -> {
                         filter = which;
                         dialog.dismiss();
-                        // The filter is shared by all follow lists; rebinding their rows applies it.
-                        for (Map.Entry<View, TextView> entry : filterPills.entrySet()) {
+                        // The filter is shared by all follow lists on screen.
+                        for (Map.Entry<View, TextView> entry : new ArrayList<>(filterPills.entrySet())) {
                             entry.getValue().setText("Filter: " + FILTERS[which]);
-                            if (entry.getKey() instanceof AbsListView) ((AbsListView) entry.getKey()).invalidateViews();
+                            refreshList(entry.getKey());
                         }
                     })
                     .show();
@@ -413,15 +455,26 @@ public class BlockCheck {
     /** Calls a method by name and the types of its arguments; a Class target means a static call. */
     private static Object invoke(Object target, String methodName, Object... args) throws Exception {
         Class<?> type = target instanceof Class ? (Class<?>) target : target.getClass();
+        // Cached: User alone has hundreds of methods, and the filter calls this for every row.
+        String key = type.getName() + '#' + methodName + '#' + args.length;
+        Method method = methodCache.get(key);
+        if (method == null || !accepts(method.getParameterTypes(), args)) {
+            method = findMethod(type, methodName, args);
+            methodCache.put(key, method);
+        }
+        try {
+            return method.invoke(target instanceof Class ? null : target, args);
+        } catch (InvocationTargetException e) {
+            throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
+        }
+    }
+
+    private static Method findMethod(Class<?> type, String methodName, Object[] args) throws NoSuchMethodException {
         for (Class<?> c = type; c != null; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
                 if (!m.getName().equals(methodName) || !accepts(m.getParameterTypes(), args)) continue;
                 m.setAccessible(true);
-                try {
-                    return m.invoke(target instanceof Class ? null : target, args);
-                } catch (InvocationTargetException e) {
-                    throw e.getCause() instanceof Exception ? (Exception) e.getCause() : e;
-                }
+                return m;
             }
         }
         throw new NoSuchMethodException(type.getName() + "." + methodName);

@@ -4,19 +4,24 @@ import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
 import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
+import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.removeInstructions
 import app.morphe.patcher.literal
 import app.morphe.patcher.methodCall
 import app.morphe.patcher.patch.classDefBy
+import app.morphe.patcher.patch.classDefForEach
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
 import app.morphe.patcher.string
 import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
+import app.morphe.patcher.util.smali.ExternalLabel
 import com.android.tools.smali.dexlib2.AccessFlags
 import com.android.tools.smali.dexlib2.Opcode
 import com.android.tools.smali.dexlib2.iface.Method
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.instruction.ReferenceInstruction
+import com.android.tools.smali.dexlib2.iface.instruction.TwoRegisterInstruction
 import com.android.tools.smali.dexlib2.iface.reference.MethodReference
 import com.android.tools.smali.dexlib2.iface.reference.TypeReference
 import java.util.logging.Logger
@@ -79,6 +84,11 @@ internal object IsVerifiedGetterFingerprint : Fingerprint(
     filters = listOf(literal("is_verified".hashCode())),
 )
 
+// Follow list adapter's rebuild: clears its rows, then adds one per user with the follow row binder.
+internal object FollowListAdapterRebuildFingerprint : Fingerprint(
+    strings = listOf("Invalid type for user groups in FollowListAdapter."),
+)
+
 internal object NamesExtensionFingerprint : Fingerprint(
     definingClass = EXTENSION_CLASS,
     name = "names",
@@ -120,6 +130,46 @@ val followingListToolsPatch = patch(
                 it.returnType == "Ljava/lang/String;" && it.name != "getItems"
         }
 
+        // Filter: rows are skipped where the adapter adds them, so filtered accounts never become views.
+        val rebuild = FollowListAdapterRebuildFingerprint.originalMethod
+        val adapterBase = FollowListAdapterRebuildFingerprint.originalClassDef.superclass!!
+        val rebuildRefs = rebuild.references().filterIsInstance<MethodReference>().filter { it.definingClass == adapterBase }
+        val addRow = rebuildRefs.first { it.parameterTypes.size == 3 && it.returnType == "I" }
+        val clearRows = rebuildRefs.first { it.parameterTypes.isEmpty() && it.returnType == "V" }
+        val rowBinder = FollowListBindViewFingerprint.originalClassDef.type
+
+        // Every adapter showing follow rows, with the method that clears and re-adds its rows.
+        val rebuilders = mutableListOf<String>()
+        classDefForEach { adapter ->
+            if (adapter.superclass != adapterBase || adapter.fields.none { it.type == rowBinder }) return@classDefForEach
+            adapter.methods.firstOrNull { method ->
+                method.implementation != null && method.references().any {
+                    it is MethodReference && it.definingClass == adapterBase && it.name == clearRows.name && it.parameterTypes.isEmpty()
+                }
+            }?.let { rebuilders += "${adapter.type.javaName()}|${it.name}|${it.parameterTypes.size}" }
+        }
+
+        mutableClassDefBy(adapterBase).methods.first {
+            it.name == addRow.name && it.returnType == "I" &&
+                it.parameterTypes.map(CharSequence::toString) == addRow.parameterTypes.map(CharSequence::toString)
+        }.apply {
+            // The row count (the return value) is read first; the store field is then read again to add.
+            val returnIndex = instructions.indexOfFirst { it.opcode == Opcode.RETURN }
+            val reloadIndex = instructions.subList(0, returnIndex).indexOfLast { it.opcode == Opcode.IGET_OBJECT }
+            val count = (getInstruction(returnIndex) as OneRegisterInstruction).registerA
+            val free = (getInstruction(reloadIndex) as TwoRegisterInstruction).registerA
+            check(free != count) { "Unexpected add-row register layout" }
+            addInstructions(
+                reloadIndex,
+                """
+                invoke-static {p1, p2}, $EXTENSION_CLASS->skipRow(Ljava/lang/Object;Ljava/lang/Object;)Z
+                move-result v$free
+                if-nez v$free, :skip_row
+                """,
+                ExternalLabel("skip_row", getInstruction(returnIndex)),
+            )
+        }
+
         val names = listOf(
             FollowingRequestFingerprint.originalClassDef.type.javaName(),
             FollowingRequestFingerprint.originalMethod.name,
@@ -133,8 +183,10 @@ val followingListToolsPatch = patch(
             profileRequest.name,
             IsPrivateGetterFingerprint.originalMethod.name,
             IsVerifiedGetterFingerprint.originalMethod.name,
+            rowBinder.javaName(),
+            rebuilders.joinToString(";"),
         )
-        Logger.getLogger("BlockCheckPatch").info("Resolved $names, callback base $callbackBase")
+        Logger.getLogger("FollowingListToolsPatch").info("Resolved $names, callback base $callbackBase")
         NamesExtensionFingerprint.method.apply {
             removeInstructions(0, instructions.size)
             addInstructions(
