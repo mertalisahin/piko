@@ -13,10 +13,10 @@ Needs a GitHub token with `read:packages` (Morphe's Gradle plugin is on GitHub P
 
 ```powershell
 $env:GITHUB_ACTOR = "mertalisahin"; $env:GITHUB_TOKEN = (gh auth token)
-.\gradlew.bat build
+.\gradlew.bat buildAndroid
 ```
 
-The bundle is `patches/build/libs/patches-<version>.mpp`.
+The bundle is `patches/build/libs/patches-<version>.mpp`. Use `buildAndroid`, not `build`: only it adds the `classes.dex` Morphe Manager needs on Android.
 
 ## Test against a real APK
 
