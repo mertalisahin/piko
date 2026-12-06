@@ -6,7 +6,7 @@ Custom Instagram patches for [Morphe](https://github.com/MorpheApp), meant to be
 | Patch | App | Description |
 |---|---|---|
 | Private account indicator | Instagram 456.0.0.53.78 | Lock next to the username of private accounts in followers and following lists |
-| Following list tools | Instagram 456.0.0.53.78 | On your own Following list: a **Filter** button (all, private, public, verified) and a **Check blocks** button. The block check also runs on its own at most every 6 hours, comparing the list with the last check and listing accounts that vanished and can no longer be found: they blocked you, or deactivated their account |
+| Following list tools | Instagram 456.0.0.53.78 | A **Filter** button (all, private, public, verified) on every followers and following list, and a **Check blocks** button on your own Following list. The block check also runs on its own at most every 6 hours, comparing the list with the last check and listing accounts that vanished and can no longer be found: they blocked you, or deactivated their account |
 
 ## Build
 

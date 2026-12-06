@@ -94,7 +94,8 @@ private fun Method.typeOf(opcode: Opcode) =
 @Suppress("unused")
 val followingListToolsPatch = patch(
     name = "Following list tools",
-    description = "Adds Filter (private, public, verified) and Check blocks buttons to your own Following list. " +
+    description = "Adds a Filter button (private, public, verified) to every followers and following list, " +
+        "and a Check blocks button to your own Following list. " +
         "The block check also runs on its own at most every 6 hours, and lists accounts that vanished from your " +
         "Following and can no longer be found: they blocked you, or deactivated their account.",
 ) {

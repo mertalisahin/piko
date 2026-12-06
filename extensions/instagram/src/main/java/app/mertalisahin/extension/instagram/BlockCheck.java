@@ -19,7 +19,6 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
-import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -29,6 +28,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -48,7 +48,8 @@ public class BlockCheck {
     private static String[] names;
     private static Field sessionField, listTypeField, configField, dataField;
     private static boolean unresolvable;
-    private static WeakReference<View> buttonList = new WeakReference<>(null);
+    // Each follow list on screen (e.g. both tabs of a pager) and the Filter button floating over it.
+    private static final Map<View, TextView> filterPills = new WeakHashMap<>();
     // Not persisted: a filter silently left on after a restart would look like missing accounts.
     private static final String[] FILTERS = {"All", "Private", "Public", "Verified"};
     private static int filter;
@@ -63,12 +64,16 @@ public class BlockCheck {
         return names[index];
     }
 
-    // Called for every row of every followers/following list.
+    // Called for every row of every followers/following list: the filter applies to all of them,
+    // the block check only to the logged-in user's own Following list.
     public static void onRowBound(Object binder, int position, View row, Object user) {
         try {
-            Object session = ownFollowingSession(binder);
-            if (session == null) return;
             setRowShown(row, matchesFilter(user));
+            Object session = ownFollowingSession(binder);
+            if (session == null) {
+                row.post(() -> addButton(row, null, null, null));
+                return;
+            }
             String myId = (String) session.getClass().getMethod("getUserId").invoke(session);
             SharedPreferences prefs = row.getContext().getSharedPreferences("mertalisahin_block_check", Context.MODE_PRIVATE);
             showPending(row, prefs, myId);
@@ -230,28 +235,33 @@ public class BlockCheck {
         return pill;
     }
 
-    /** Floating Filter and Check blocks buttons over the own Following list, shown while the list is on screen. */
+    /**
+     * Floating Filter button over a follow list, plus Check blocks when it is the own Following list
+     * (session non-null). Shown while the list is on screen.
+     */
     private static void addButton(View row, Object session, String myId, SharedPreferences prefs) {
         if (!(row.getParent() instanceof View)) return;
         View list = (View) row.getParent();
-        if (buttonList.get() == list) return;
+        if (filterPills.containsKey(list)) return;
         View content = list.getRootView().findViewById(android.R.id.content);
         if (!(content instanceof FrameLayout)) return;
         FrameLayout overlay = (FrameLayout) content;
-        buttonList = new WeakReference<>(list);
 
         Context context = list.getContext();
         float density = context.getResources().getDisplayMetrics().density;
         TextView filterPill = pill(context, "Filter: " + FILTERS[filter], density);
-        filterPill.setOnClickListener(v -> chooseFilter(filterPill, list));
-        TextView checkPill = pill(context, "Check blocks", density);
-        checkPill.setOnClickListener(v -> runManually(checkPill, session, myId, prefs));
+        filterPill.setOnClickListener(v -> chooseFilter(filterPill));
         LinearLayout button = new LinearLayout(context);
         button.addView(filterPill);
-        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        gap.setMarginStart(Math.round(8 * density));
-        button.addView(checkPill, gap);
+        if (session != null) {
+            TextView checkPill = pill(context, "Check blocks", density);
+            checkPill.setOnClickListener(v -> runManually(checkPill, session, myId, prefs));
+            LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            gap.setMarginStart(Math.round(8 * density));
+            button.addView(checkPill, gap);
+        }
+        filterPills.put(list, filterPill);
         // Room for the pills' shadows.
         int shadow = Math.round(6 * density);
         button.setPadding(shadow, shadow, shadow, shadow);
@@ -287,22 +297,24 @@ public class BlockCheck {
                 v.getViewTreeObserver().removeOnScrollChangedListener(onScroll);
                 v.removeOnAttachStateChangeListener(this);
                 overlay.removeView(button);
-                if (buttonList.get() == v) buttonList = new WeakReference<>(null);
+                filterPills.remove(v);
             }
         });
         place.run();
     }
 
-    private static void chooseFilter(TextView filterPill, View list) {
+    private static void chooseFilter(TextView filterPill) {
         try {
             new AlertDialog.Builder(filterPill.getContext())
                     .setTitle("Show accounts")
                     .setSingleChoiceItems(FILTERS, filter, (dialog, which) -> {
                         filter = which;
-                        filterPill.setText("Filter: " + FILTERS[which]);
                         dialog.dismiss();
-                        // Rebinds the visible rows, which applies the filter to them.
-                        if (list instanceof AbsListView) ((AbsListView) list).invalidateViews();
+                        // The filter is shared by all follow lists; rebinding their rows applies it.
+                        for (Map.Entry<View, TextView> entry : filterPills.entrySet()) {
+                            entry.getValue().setText("Filter: " + FILTERS[which]);
+                            if (entry.getKey() instanceof AbsListView) ((AbsListView) entry.getKey()).invalidateViews();
+                        }
                     })
                     .show();
         } catch (Exception e) {
