@@ -3,11 +3,21 @@ package app.mertalisahin.extension.instagram;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.graphics.Rect;
+import android.graphics.drawable.GradientDrawable;
 import android.util.Log;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
+import android.widget.FrameLayout;
+import android.widget.TextView;
+import android.widget.Toast;
 
 import org.json.JSONObject;
 
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
@@ -36,6 +46,7 @@ public class BlockCheck {
     private static String[] names;
     private static Field sessionField, listTypeField, configField, dataField;
     private static boolean unresolvable;
+    private static WeakReference<View> buttonList = new WeakReference<>(null);
 
     /** Replaced at patch time with Instagram's obfuscated names, one per line (see BlockCheckPatch). */
     private static String names() {
@@ -55,11 +66,14 @@ public class BlockCheck {
             String myId = (String) session.getClass().getMethod("getUserId").invoke(session);
             SharedPreferences prefs = row.getContext().getSharedPreferences("mertalisahin_block_check", Context.MODE_PRIVATE);
             showPending(row, prefs, myId);
+            // Rows are bound before ListView attaches them, so the list is only known after this.
+            row.post(() -> addButton(row, session, myId, prefs));
             if (System.currentTimeMillis() - prefs.getLong("last_" + myId, 0) < INTERVAL_MS) return;
             if (!running.compareAndSet(false, true)) return;
             new Thread(() -> {
                 try {
-                    if (check(session, myId, prefs)) row.post(() -> showPending(row, prefs, myId));
+                    List<String> found = check(session, myId, prefs);
+                    if (found != null && !found.isEmpty()) row.post(() -> showPending(row, prefs, myId));
                 } catch (Throwable e) {
                     Log.e(TAG, "Check failed, will retry next time", e);
                 } finally {
@@ -127,10 +141,13 @@ public class BlockCheck {
         return false;
     }
 
-    /** Runs one check on a background thread. Returns true if it found something to report. */
-    private static boolean check(Object session, String myId, SharedPreferences prefs) throws Exception {
+    /**
+     * Runs one check on a background thread and adds what it found to the pending report.
+     * Returns the accounts found, or null if the check could not complete (nothing is saved then).
+     */
+    private static List<String> check(Object session, String myId, SharedPreferences prefs) throws Exception {
         Map<String, String> following = fetchFollowing(session, myId);
-        if (following == null || following.isEmpty()) return false;
+        if (following == null || following.isEmpty()) return null;
 
         String saved = prefs.getString("snapshot_" + myId, null);
         List<String> found = new ArrayList<>();
@@ -143,7 +160,7 @@ public class BlockCheck {
             }
             if (!missing.isEmpty()) {
                 // A lookup of someone still followed must succeed, or "not found" can't be trusted.
-                if (fetchUser(session, following.keySet().iterator().next()) == null) return false;
+                if (fetchUser(session, following.keySet().iterator().next()) == null) return null;
                 for (int i = 0; i < missing.size(); i++) {
                     String id = missing.get(i);
                     // Over the limit: keep them in the snapshot so the next check looks them up.
@@ -161,7 +178,99 @@ public class BlockCheck {
             editor.putString("pending_" + myId, pending + String.join("\n", found) + "\n");
         }
         editor.apply();
-        return !found.isEmpty();
+        return found;
+    }
+
+    /** Floating "Check blocks" button over the own Following list, shown while the list is on screen. */
+    private static void addButton(View row, Object session, String myId, SharedPreferences prefs) {
+        if (!(row.getParent() instanceof View)) return;
+        View list = (View) row.getParent();
+        if (buttonList.get() == list) return;
+        View content = list.getRootView().findViewById(android.R.id.content);
+        if (!(content instanceof FrameLayout)) return;
+        FrameLayout overlay = (FrameLayout) content;
+        buttonList = new WeakReference<>(list);
+
+        Context context = list.getContext();
+        float density = context.getResources().getDisplayMetrics().density;
+        TextView button = new TextView(context);
+        button.setText("Check blocks");
+        button.setTextColor(Color.WHITE);
+        button.setTextSize(14);
+        button.setGravity(Gravity.CENTER);
+        int padH = Math.round(16 * density), padV = Math.round(10 * density);
+        button.setPadding(padH, padV, padH, padV);
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(0xE6262626);
+        background.setCornerRadius(24 * density);
+        button.setBackground(background);
+        button.setElevation(6 * density);
+        button.setVisibility(View.GONE);
+        button.setOnClickListener(v -> runManually(button, session, myId, prefs));
+        overlay.addView(button, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Follow the list: in a pager the Followers tab shares the screen, so hide when it is swiped away.
+        int margin = Math.round(16 * density);
+        Rect visible = new Rect();
+        int[] origin = new int[2];
+        Runnable place = () -> {
+            boolean shown = list.isShown() && list.getGlobalVisibleRect(visible) && visible.width() * 2 > list.getWidth();
+            button.setVisibility(shown ? View.VISIBLE : View.GONE);
+            if (!shown) return;
+            overlay.getLocationInWindow(origin);
+            button.setX(visible.right - origin[0] - button.getWidth() - margin);
+            button.setY(visible.bottom - origin[1] - button.getHeight() - margin);
+        };
+        ViewTreeObserver.OnGlobalLayoutListener onLayout = place::run;
+        ViewTreeObserver.OnScrollChangedListener onScroll = place::run;
+        list.getViewTreeObserver().addOnGlobalLayoutListener(onLayout);
+        list.getViewTreeObserver().addOnScrollChangedListener(onScroll);
+        list.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override
+            public void onViewAttachedToWindow(View v) {
+            }
+
+            @Override
+            public void onViewDetachedFromWindow(View v) {
+                v.getViewTreeObserver().removeOnGlobalLayoutListener(onLayout);
+                v.getViewTreeObserver().removeOnScrollChangedListener(onScroll);
+                v.removeOnAttachStateChangeListener(this);
+                overlay.removeView(button);
+                if (buttonList.get() == v) buttonList = new WeakReference<>(null);
+            }
+        });
+        place.run();
+    }
+
+    /** Runs a check now, ignoring the interval, and always reports the outcome. */
+    private static void runManually(View button, Object session, String myId, SharedPreferences prefs) {
+        Context context = button.getContext();
+        if (!running.compareAndSet(false, true)) {
+            Toast.makeText(context, "A block check is already running", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(context, "Checking your Following list…", Toast.LENGTH_SHORT).show();
+        boolean firstRun = !prefs.contains("snapshot_" + myId);
+        new Thread(() -> {
+            List<String> found = null;
+            try {
+                found = check(session, myId, prefs);
+            } catch (Throwable e) {
+                Log.e(TAG, "Manual check failed", e);
+            } finally {
+                running.set(false);
+            }
+            List<String> result = found;
+            button.post(() -> {
+                if (result != null && !result.isEmpty()) showPending(button, prefs, myId);
+                else showDialog(button, "Block check", result == null
+                        ? "The check could not finish (no connection, or Instagram refused the requests). Nothing was changed; try again later."
+                        : firstRun
+                        ? "Saved your Following list. The next check compares against it."
+                        : "No one disappeared from your Following list since the last check.");
+            });
+        }, TAG).start();
     }
 
     /** Id to username for everyone you follow, or null if any page failed. */
@@ -201,16 +310,24 @@ public class BlockCheck {
     private static void showPending(View row, SharedPreferences prefs, String myId) {
         String pending = prefs.getString("pending_" + myId, null);
         if (pending == null || !row.isAttachedToWindow()) return;
+        if (showDialog(row, "Possibly blocked you", "These accounts disappeared from your Following and their "
+                + "profiles can no longer be found. They blocked you, or deactivated or deleted their account.\n\n"
+                + pending.trim())) {
+            prefs.edit().remove("pending_" + myId).apply();
+        }
+    }
+
+    private static boolean showDialog(View anchor, String title, String message) {
         try {
-            new AlertDialog.Builder(row.getContext())
-                    .setTitle("Possibly blocked you")
-                    .setMessage("These accounts disappeared from your Following and their profiles can no longer be found. "
-                            + "They blocked you, or deactivated or deleted their account.\n\n" + pending.trim())
+            new AlertDialog.Builder(anchor.getContext())
+                    .setTitle(title)
+                    .setMessage(message)
                     .setPositiveButton(android.R.string.ok, null)
                     .show();
-            prefs.edit().remove("pending_" + myId).apply();
+            return true;
         } catch (Exception e) {
-            Log.e(TAG, "Failed to show result, will retry", e);
+            Log.e(TAG, "Failed to show dialog", e);
+            return false;
         }
     }
 
