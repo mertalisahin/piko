@@ -2,18 +2,17 @@ package app.mertalisahin.patches.instagram
 
 import app.morphe.patcher.Fingerprint
 import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
-import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
 import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
 import app.morphe.patcher.extensions.InstructionExtensions.instructions
 import app.morphe.patcher.extensions.InstructionExtensions.removeInstructions
-import app.morphe.patcher.literal
+import app.morphe.patcher.fieldAccess
 import app.morphe.patcher.methodCall
+import app.morphe.patcher.opcode
 import app.morphe.patcher.patch.classDefBy
 import app.morphe.patcher.patch.classDefForEach
 import app.morphe.patcher.patch.mutableClassDefBy
 import app.morphe.patcher.patch.patch
-import app.morphe.patcher.string
 import app.morphe.patcher.util.addInstructionsAtControlFlowLabel
 import app.morphe.patcher.util.smali.ExternalLabel
 import com.android.tools.smali.dexlib2.AccessFlags
@@ -29,13 +28,19 @@ import java.util.logging.Logger
 private const val EXTENSION_CLASS = "$EXTENSION_PACKAGE/BlockCheck;"
 private const val CALLBACK_CLASS = "$EXTENSION_PACKAGE/FollowingPageCallback;"
 
-// Synchronous users/{id}/info/ lookup: builds the request, attaches a result-capturing callback,
-// runs it inline and returns the User (null for an API error such as "User not found").
-internal object ProfileUserRequestFingerprint : Fingerprint(
+// Synchronous users/{id}/info/ lookup: builds the request (its path read from Instagram's string
+// table and formatted), attaches a result-capturing callback, runs it inline and returns the User
+// (null for an API error such as "User not found").
+private fun profileUserRequestFingerprint(user: String) = Fingerprint(
     accessFlags = listOf(AccessFlags.PUBLIC, AccessFlags.FINAL),
     parameters = listOf(USER_SESSION_CLASS, "Ljava/lang/String;"),
-    returnType = USER_CLASS,
-    strings = listOf("users/%s/info/"),
+    returnType = user,
+    filters = listOf(
+        methodCall(parameters = listOf("I"), returnType = "Ljava/lang/String;", opcode = Opcode.INVOKE_STATIC),
+        opcode(Opcode.MOVE_RESULT_OBJECT, location = MatchAfterImmediately()),
+        methodCall(parameters = listOf("Ljava/lang/String;", "[Ljava/lang/Object;"), location = MatchAfterImmediately()),
+        fieldAccess(type = user, opcode = Opcode.IGET_OBJECT),
+    ),
 )
 
 // friendships/{id}/following/ request builder: (session, path, query, source, max_id, ..., order, ...).
@@ -51,37 +56,6 @@ internal object FollowingResponseFingerprint : Fingerprint(
     parameters = listOf("Ljava/lang/Object;"),
     strings = listOf("loggedInUserWithFoldingFollowingListModelByUserId"),
     filters = listOf(methodCall(name = "getItems")),
-)
-
-internal object UsernameFingerprint : Fingerprint(
-    definingClass = USER_CLASS,
-    returnType = "Ljava/lang/String;",
-    parameters = listOf(),
-    filters = listOf(
-        literal("username".hashCode()),
-        methodCall(
-            definingClass = "Lcom/instagram/pando/livetree/LiveTreeJNI;",
-            returnType = "Ljava/lang/String;",
-            location = MatchAfterWithin(1),
-        ),
-    ),
-)
-
-// Writes the user's strong id; the call right after the key is the id getter.
-internal object UserIdFingerprint : Fingerprint(
-    definingClass = USER_CLASS,
-    returnType = "Lcom/facebook/pando/TreeUpdaterJNI;",
-    filters = listOf(
-        string("strong_id__"),
-        methodCall(definingClass = "this", parameters = listOf(), returnType = "Ljava/lang/String;", location = MatchAfterImmediately()),
-    ),
-)
-
-internal object IsVerifiedGetterFingerprint : Fingerprint(
-    definingClass = USER_CLASS,
-    returnType = "Ljava/lang/Boolean;",
-    parameters = listOf(),
-    filters = listOf(literal("is_verified".hashCode())),
 )
 
 // Follow list adapter's rebuild: clears its rows, then adds one per user with the follow row binder.
@@ -111,11 +85,16 @@ val followingListToolsPatch = patch(
 ) {
     compatibleWith(COMPATIBILITY_INSTAGRAM)
 
-    extendWith(EXTENSION_FILE)
+    dependsOn(userModelPatch)
 
     execute {
-        val profileRequest = ProfileUserRequestFingerprint.originalMethod
-        val callbackBase = classDefBy(profileRequest.typeOf(Opcode.NEW_INSTANCE)).superclass!!
+        val profileRequest = profileUserRequestFingerprint(userClass).originalMethod
+        val callbackImpl = classDefBy(profileRequest.typeOf(Opcode.NEW_INSTANCE))
+        val callbackBase = callbackImpl.superclass!!
+        // The callback's success hook: its one (Object)V override, which stores the parsed result.
+        val onSuccess = callbackImpl.methods.single {
+            it.returnType == "V" && it.parameterTypes.map(CharSequence::toString) == listOf("Ljava/lang/Object;")
+        }.name
         val methodRefs = profileRequest.references().filterIsInstance<MethodReference>()
         val attach = methodRefs.first { it.parameterTypes.singleOrNull()?.toString() == callbackBase }
         // The inline runner is the static (task)V call that follows attaching the callback.
@@ -177,16 +156,12 @@ val followingListToolsPatch = patch(
             runner.definingClass.javaName(),
             runner.name,
             nextMaxId.name,
-            UsernameFingerprint.originalMethod.name,
-            UserIdFingerprint.instructionMatches.last().methodReference.name,
             profileRequest.definingClass.javaName(),
             profileRequest.name,
-            IsPrivateGetterFingerprint.originalMethod.name,
-            IsVerifiedGetterFingerprint.originalMethod.name,
             rowBinder.javaName(),
             rebuilders.joinToString(";"),
         )
-        Logger.getLogger("FollowingListToolsPatch").info("Resolved $names, callback base $callbackBase")
+        Logger.getLogger("FollowingListToolsPatch").info("Resolved $names, user $userClass, callback $callbackBase.$onSuccess")
         NamesExtensionFingerprint.method.apply {
             removeInstructions(0, instructions.size)
             addInstructions(
@@ -198,8 +173,12 @@ val followingListToolsPatch = patch(
             )
         }
 
-        // Instagram's callback base class has an obfuscated name Java can't extend directly.
-        mutableClassDefBy(CALLBACK_CLASS).setSuperClass(callbackBase)
+        // Instagram's callback base class has an obfuscated name Java can't extend directly, and its
+        // success hook's name changes between versions.
+        mutableClassDefBy(CALLBACK_CLASS).apply {
+            setSuperClass(callbackBase)
+            methods.single { it.name == "onSuccess" }.setName(onSuccess)
+        }
 
         FollowListBindViewFingerprint.method.apply {
             addInstructionsAtControlFlowLabel(

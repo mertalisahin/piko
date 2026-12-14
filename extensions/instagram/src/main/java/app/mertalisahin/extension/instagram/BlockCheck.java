@@ -19,13 +19,16 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.widget.WrapperListAdapter;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.text.DateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -44,6 +47,7 @@ public class BlockCheck {
     private static final long INTERVAL_MS = 6 * 60 * 60 * 1000L;
     private static final int MAX_PAGES = 100;
     private static final int MAX_LOOKUPS = 30;
+    private static final int MAX_HISTORY = 100;
     private static final String USER_SESSION = "com.instagram.common.session.UserSession";
     private static final String FOLLOW_LIST_DATA = "com.instagram.follow.analytics.FollowListData";
 
@@ -62,7 +66,7 @@ public class BlockCheck {
     private static final String[] FILTERS = {"All", "Private", "Public", "Verified"};
     private static int filter;
 
-    /** Replaced at patch time with Instagram's obfuscated names, one per line (see BlockCheckPatch). */
+    /** Replaced at patch time with Instagram's obfuscated names, one per line (see FollowingListToolsPatch). */
     private static String names() {
         return "";
     }
@@ -203,15 +207,56 @@ public class BlockCheck {
             String pending = prefs.getString("pending_" + myId, "");
             editor.putString("pending_" + myId, pending + String.join("\n", found) + "\n");
         }
+        editor.putString("history_" + myId, addHistory(prefs.getString("history_" + myId, null), saved == null,
+                following.size(), found));
         editor.apply();
         return found;
+    }
+
+    /** Appends one finished check to the stored history, keeping the newest MAX_HISTORY. */
+    private static String addHistory(String stored, boolean firstRun, int following, List<String> found) throws Exception {
+        JSONArray history = stored == null ? new JSONArray() : new JSONArray(stored);
+        history.put(new JSONObject()
+                .put("time", System.currentTimeMillis())
+                .put("first", firstRun)
+                .put("following", following)
+                .put("found", new JSONArray(found)));
+        JSONArray kept = new JSONArray();
+        for (int i = Math.max(0, history.length() - MAX_HISTORY); i < history.length(); i++) kept.put(history.get(i));
+        return kept.toString();
+    }
+
+    private static void showHistory(View anchor, SharedPreferences prefs, String myId) {
+        StringBuilder text = new StringBuilder();
+        try {
+            JSONArray history = new JSONArray(prefs.getString("history_" + myId, "[]"));
+            DateFormat format = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT);
+            for (int i = history.length() - 1; i >= 0; i--) {
+                JSONObject entry = history.getJSONObject(i);
+                JSONArray found = entry.getJSONArray("found");
+                text.append(format.format(new Date(entry.getLong("time")))).append('\n');
+                if (entry.optBoolean("first")) {
+                    text.append("First check, saved ").append(entry.getInt("following")).append(" accounts");
+                } else if (found.length() == 0) {
+                    text.append("No changes (").append(entry.getInt("following")).append(" following)");
+                } else {
+                    text.append(found.length()).append(" possibly blocked you:");
+                    for (int j = 0; j < found.length(); j++) text.append(' ').append(found.getString(j));
+                }
+                text.append("\n\n");
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to read history", e);
+        }
+        showDialog(anchor, "Block check history",
+                text.length() == 0 ? "No check has finished yet." : text.toString().trim(), null);
     }
 
     private static boolean matchesFilter(Object user) {
         if (filter == 0) return true;
         try {
-            if (filter == 3) return Boolean.TRUE.equals(invoke(user, name(11)));
-            return (filter == 1) == Boolean.TRUE.equals(invoke(user, name(10)));
+            if (filter == 3) return Boolean.TRUE.equals(Model.value(user, Model.IS_VERIFIED));
+            return (filter == 1) == Boolean.TRUE.equals(Model.value(user, Model.IS_PRIVATE));
         } catch (Exception e) {
             Log.e(TAG, "Failed to read row user", e);
             return true;
@@ -222,7 +267,7 @@ public class BlockCheck {
     public static boolean skipRow(Object binder, Object model) {
         if (filter == 0 || binder == null) return false;
         try {
-            if (rowBinderClass == null) rowBinderClass = Class.forName(name(12));
+            if (rowBinderClass == null) rowBinderClass = Class.forName(name(8));
             return binder.getClass() == rowBinderClass && !matchesFilter(model);
         } catch (Exception e) {
             Log.e(TAG, "Failed to filter row", e);
@@ -237,7 +282,7 @@ public class BlockCheck {
         if (adapter instanceof WrapperListAdapter) adapter = ((WrapperListAdapter) adapter).getWrappedAdapter();
         if (adapter == null) return;
         try {
-            for (String entry : name(13).split(";")) {
+            for (String entry : name(9).split(";")) {
                 String[] parts = entry.split("\\|");
                 if (parts.length != 3 || !parts[0].equals(adapter.getClass().getName())) continue;
                 for (Method m : adapter.getClass().getDeclaredMethods()) {
@@ -298,6 +343,10 @@ public class BlockCheck {
         if (session != null) {
             TextView checkPill = pill(context, "Check blocks", density);
             checkPill.setOnClickListener(v -> runManually(checkPill, session, myId, prefs));
+            checkPill.setOnLongClickListener(v -> {
+                showHistory(checkPill, prefs, myId);
+                return true;
+            });
             LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             gap.setMarginStart(Math.round(8 * density));
@@ -389,7 +438,8 @@ public class BlockCheck {
                         ? "The check could not finish (no connection, or Instagram refused the requests). Nothing was changed; try again later."
                         : firstRun
                         ? "Saved your Following list. The next check compares against it."
-                        : "No one disappeared from your Following list since the last check.");
+                        : "No one disappeared from your Following list since the last check.",
+                        () -> showHistory(button, prefs, myId));
             });
         }, TAG).start();
     }
@@ -407,7 +457,8 @@ public class BlockCheck {
             if (callback.response == null) return null;
 
             for (Object user : (List<?>) invoke(callback.response, "getItems")) {
-                following.put((String) invoke(user, name(7)), (String) invoke(user, name(6)));
+                Object id = Model.value(user, Model.ID);
+                if (id != null) following.put(id.toString(), (String) Model.value(user, Model.USERNAME));
             }
             String next = (String) invoke(callback.response, name(5));
             if (next == null || next.isEmpty() || next.equals(maxId)) return following;
@@ -418,11 +469,11 @@ public class BlockCheck {
 
     /** The profile, or null when Instagram answers with an error such as "User not found". Throws on network failure. */
     private static Object fetchUser(Object session, String id) throws Exception {
-        Class<?> repository = Class.forName(name(8));
+        Class<?> repository = Class.forName(name(6));
         for (Field f : repository.getDeclaredFields()) {
             if (Modifier.isStatic(f.getModifiers()) && f.getType() == repository) {
                 f.setAccessible(true);
-                return invoke(f.get(null), name(9), session, id);
+                return invoke(f.get(null), name(7), session, id);
             }
         }
         throw new IllegalStateException("Profile repository instance not found");
@@ -433,18 +484,20 @@ public class BlockCheck {
         if (pending == null || !row.isAttachedToWindow()) return;
         if (showDialog(row, "Possibly blocked you", "These accounts disappeared from your Following and their "
                 + "profiles can no longer be found. They blocked you, or deactivated or deleted their account.\n\n"
-                + pending.trim())) {
+                + pending.trim(), () -> showHistory(row, prefs, myId))) {
             prefs.edit().remove("pending_" + myId).apply();
         }
     }
 
-    private static boolean showDialog(View anchor, String title, String message) {
+    /** Shows a dialog; a non-null history adds a History button that opens it. */
+    private static boolean showDialog(View anchor, String title, String message, Runnable history) {
         try {
-            new AlertDialog.Builder(anchor.getContext())
+            AlertDialog.Builder builder = new AlertDialog.Builder(anchor.getContext())
                     .setTitle(title)
                     .setMessage(message)
-                    .setPositiveButton(android.R.string.ok, null)
-                    .show();
+                    .setPositiveButton(android.R.string.ok, null);
+            if (history != null) builder.setNeutralButton("History", (dialog, which) -> history.run());
+            builder.show();
             return true;
         } catch (Exception e) {
             Log.e(TAG, "Failed to show dialog", e);

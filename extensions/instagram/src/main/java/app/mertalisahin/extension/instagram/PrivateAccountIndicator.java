@@ -23,11 +23,6 @@ public class PrivateAccountIndicator {
         }
     }
 
-    /** Body replaced at patch time with a call to Instagram's User "is_private" getter. */
-    private static Boolean isPrivate(Object user) {
-        return null;
-    }
-
     // Runs for every row, since recycled rows of public accounts must lose a previous lock.
     public static void onRowBound(View row, Object user) {
         try {
@@ -43,7 +38,7 @@ public class PrivateAccountIndicator {
             // A compound drawable sits outside the text, so ellipsizing a long username keeps it visible.
             Drawable[] drawables = username.getCompoundDrawablesRelative();
             Drawable end = drawables[2] instanceof LockDrawable ? null : drawables[2];
-            if (Boolean.TRUE.equals(isPrivate(user))) {
+            if (Boolean.TRUE.equals(Model.value(user, Model.IS_PRIVATE))) {
                 Drawable icon = context.getDrawable(lockId).mutate();
                 icon.setColorFilter(new PorterDuffColorFilter(username.getCurrentTextColor(), PorterDuff.Mode.SRC_IN));
                 end = new LockDrawable(icon);
